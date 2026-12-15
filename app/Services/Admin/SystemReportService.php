@@ -20,10 +20,11 @@ class SystemReportService
         $until = $month->copy()->addMonth()->utc();
         $donors = User::where('role', 'donor')->whereNull('deactivated_at');
         $counts = AssessmentSummary::counts($donors);
-        $participations = DB::table('donation_participations as participation')->join('users', 'users.id', '=', 'participation.user_id')
-            ->where('users.role', 'donor')->where('participation.joined_at', '>=', $from)->where('participation.joined_at', '<', $until)
+        $participationQuery = DB::table('donation_participations as participation')->join('users', 'users.id', '=', 'participation.user_id')
+            ->where('users.role', 'donor')->where('participation.joined_at', '>=', $from)->where('participation.joined_at', '<', $until);
+        $participations = $this->filterDonations($participationQuery, 'participation', $filters)
             ->selectRaw('participation.status, COUNT(*) as total')->groupBy('participation.status')->pluck('total', 'status');
-        $completed = $this->completed($from, $until);
+        $completed = $this->filterDonations($this->completed($from, $until), 'completed', $filters);
         $blood = (clone $completed)->join('donor_profiles as profile', 'profile.user_id', '=', 'completed.user_id')
             ->selectRaw('profile.blood_type, COUNT(*) as total')->groupBy('profile.blood_type')->pluck('total', 'blood_type');
         $weekly = $this->weekly($completed, $month);
@@ -35,9 +36,16 @@ class SystemReportService
             ->orderByDesc('vouchers.id')->select(['vouchers.reward_snapshot', 'rewards.name as reward_name'])->first() : null;
         $pointsIssued = DB::table('point_transactions')->where('amount', '>', 0)
             ->where('created_at', '>=', $from)->where('created_at', '<', $until)->sum('amount');
+        $events = DB::table('donation_opportunities')->orderBy('title')->orderBy('id')->get(['id', 'title'])
+            ->map(fn ($event): array => ['id' => (string) $event->id, 'title' => $event->title])->all();
+        $events[] = ['id' => 'red-cross-dagupan', 'title' => DonationOpportunity::redCrossDagupan()['title']];
+        $eventId = isset($filters['event_id']) ? (string) $filters['event_id'] : null;
 
         return [
             'period' => $month->format('Y-m'), 'generated_at' => now()->toISOString(),
+            'filters' => ['blood_type' => $filters['blood_type'] ?? null, 'event_id' => $eventId,
+                'event_title' => $eventId === null ? null : collect($events)->firstWhere('id', $eventId)['title']],
+            'events' => $events,
             'data' => [
                 'donor_summary' => ['total' => array_sum($counts), 'eligible' => (int) ($counts['eligible'] ?? 0),
                     'not_eligible' => (int) ($counts['not_eligible'] ?? 0) + (int) ($counts['temporarily_ineligible'] ?? 0)],
@@ -54,10 +62,10 @@ class SystemReportService
                 'reward_redemptions' => $this->rewardRows($purchases),
                 'notes' => 'Donor Summary uses all current active registered donor accounts and their latest saved assessments, regardless of the selected period. '
                     .'Preliminary self-assessment results are separate from historical questionnaire results; final screening is performed by qualified personnel. '
-                    .'Blood Distribution counts completed donation events during the selected month using current saved blood types; missing or unrecognized blood types are omitted. '
-                    .'Total Participations and review statuses use joins during the selected month and current statuses. Completed donations use verification dates, including deduplicated legacy history; undated completions are excluded. '
-                    .'Rewards count owned voucher purchases with matching points debits, as in Rewards Analytics. Points issued are positive ledger credits. All monthly activity uses Philippine time (UTC+8). '
-                    .'Tables show up to '.self::RECORD_LIMIT.' recent records each; summary and chart totals cover the entire month.',
+                    .'Donation summaries, charts and completed rows use the applied blood type and event filters. Blood Distribution uses current saved blood types; missing or unrecognized blood types are omitted. '
+                    .'Total Participations and review statuses use joins during the selected month and current statuses. Completed donations use verification dates, including deduplicated legacy history; undated completions are excluded. Legacy records without a same-owner event link are excluded when an event is selected. '
+                    .'Rewards are period-wide, independent of blood type and event: owned voucher purchases with matching points debits, as in Rewards Analytics. Points issued are positive ledger credits. Donor Summary is independent of all report filters. All monthly activity uses Philippine time (UTC+8). '
+                    .'Tables show up to '.self::RECORD_LIMIT.' recent records each; donation totals cover all matching completions and reward totals cover the entire month.',
             ],
         ];
     }
@@ -70,14 +78,36 @@ class SystemReportService
             ->where('participation.verified_at', '>=', $from)->where('participation.verified_at', '<', $until)
             ->selectRaw("participation.id, participation.user_id, participation.verified_at, participation.donation_opportunity_id, participation.source_type, NULL as location, 'participation' as kind");
         $legacy = DB::table('donation_records as record')->join('users', 'users.id', '=', 'record.user_id')
+            ->leftJoin('donation_participations as linked', function ($join): void {
+                $join->on('linked.id', '=', 'record.donation_participation_id')->on('linked.user_id', '=', 'record.user_id');
+            })
             ->where('users.role', 'donor')->where('record.status', 'completed')
             ->where('record.verified_at', '>=', $from)->where('record.verified_at', '<', $until)
             ->whereNotExists(fn (Builder $query) => $query->selectRaw('1')->from('donation_participations as represented')
                 ->whereColumn('represented.id', 'record.donation_participation_id')->whereColumn('represented.user_id', 'record.user_id')
                 ->where('represented.status', 'completed'))
-            ->selectRaw("record.id, record.user_id, record.verified_at, NULL as donation_opportunity_id, NULL as source_type, record.location, 'legacy' as kind");
+            ->selectRaw("record.id, record.user_id, record.verified_at, linked.donation_opportunity_id, linked.source_type, record.location, 'legacy' as kind");
 
         return DB::query()->fromSub($participations->unionAll($legacy), 'completed');
+    }
+
+    private function filterDonations(Builder $query, string $alias, array $filters): Builder
+    {
+        if (isset($filters['blood_type'])) {
+            $type = $filters['blood_type'];
+            $types = in_array($type, ['A', 'B', 'AB', 'O'], true) ? [$type.'+', $type.'-'] : [$type];
+            $query->whereExists(fn (Builder $profile) => $profile->selectRaw('1')->from('donor_profiles as blood_profile')
+                ->whereColumn('blood_profile.user_id', $alias.'.user_id')->whereIn('blood_profile.blood_type', $types));
+        }
+        if (isset($filters['event_id'])) {
+            if ($filters['event_id'] === 'red-cross-dagupan') {
+                $query->where($alias.'.source_type', 'red_cross_dagupan');
+            } else {
+                $query->where($alias.'.donation_opportunity_id', $filters['event_id']);
+            }
+        }
+
+        return $query;
     }
 
     private function weekly(Builder $completed, Carbon $month): array
