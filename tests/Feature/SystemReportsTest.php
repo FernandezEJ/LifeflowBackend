@@ -327,4 +327,97 @@ class SystemReportsTest extends TestCase
         $this->assertLessThanOrEqual(19, $queryCount, 'Report queries include one permanent-post lookup, not one per donor or transaction.');
 
     }
+
+    public function test_all_blood_types_and_groups_filter_complete_history_without_prefix_matches(): void
+    {
+        $this->signIn();
+        foreach (['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'] as $index => $type) {
+            $donor = $this->donor();
+            $this->profile($donor, $type);
+            for ($row = 0; $row <= $index; $row++) {
+                $this->participation($donor, 'completed');
+            }
+            $this->participation($donor, 'completed', '2026-09-30 16:00:00');
+            $this->participation($donor, 'completed', '2026-08-31 15:59:59');
+            $this->participation($donor, 'completed', null);
+            $this->participation($donor, 'cancelled');
+            $this->participation($donor, 'pending');
+        }
+        $this->participation($this->donor(), 'completed');
+        $expected = ['A+' => 1, 'A-' => 2, 'B+' => 3, 'B-' => 4, 'AB+' => 5, 'AB-' => 6, 'O+' => 7, 'O-' => 8,
+            'A' => 3, 'B' => 7, 'AB' => 11, 'O' => 15];
+        foreach ($expected as $type => $count) {
+            $report = $this->report(['year' => 2026, 'month' => 9, 'blood_type' => $type]);
+            $data = $report['data'];
+            $this->assertSame($type, $report['filters']['blood_type']);
+            $this->assertSame($count, $data['donation_summary']['completed'], $type);
+            $this->assertSame($count, array_sum(array_column($data['weekly_donations'], 'donations')));
+            $this->assertSame($count, array_sum(array_column($data['blood_types'], 'value')));
+            foreach ($data['completed_donations'] as $row) {
+                $this->assertContains($row['bloodType'], str_contains($type, '+') || str_contains($type, '-') ? [$type] : [$type.'+', $type.'-']);
+            }
+        }
+    }
+
+    public function test_event_filters_combine_with_blood_period_and_legacy_links_without_filtering_rewards_or_donors(): void
+    {
+        $this->signIn();
+        $event = DB::table('donation_opportunities')->insertGetId(['title' => 'Historical Drive', 'description' => 'Test only',
+            'location' => 'Test location', 'event_date' => '2026-01-01', 'deleted_at' => now()]);
+        $otherEvent = DB::table('donation_opportunities')->insertGetId(['title' => 'Other Drive', 'description' => 'Test only',
+            'location' => 'Test location', 'event_date' => '2026-12-01']);
+        $donor = $this->donor();
+        $this->profile($donor, 'A+');
+        for ($index = 0; $index < 23; $index++) {
+            $id = $this->participation($donor, 'completed');
+            DB::table('donation_participations')->where('id', $id)->update(['donation_opportunity_id' => $event, 'source_type' => 'admin_announcement']);
+        }
+        $this->legacy($donor, $id); // Same-owner completed record stays deduplicated.
+        $linked = $this->participation($donor, 'pending');
+        DB::table('donation_participations')->where('id', $linked)->update(['donation_opportunity_id' => $event, 'source_type' => 'admin_announcement']);
+        $this->legacy($donor, $linked); // Trusted legacy completion can use its same-owner event.
+        $this->legacy($donor); // No event link: included only in All Events.
+        $otherDonor = $this->donor();
+        $this->profile($otherDonor, 'AB+');
+        $foreign = $this->participation($otherDonor, 'completed');
+        DB::table('donation_participations')->where('id', $foreign)->update(['donation_opportunity_id' => $otherEvent, 'source_type' => 'admin_announcement']);
+        $this->legacy($donor, $foreign); // A foreign-owner link cannot attribute an event.
+        $permanent = $this->participation($donor, 'completed');
+        $reward = Reward::create(['name' => 'Test reward', 'points_cost' => 100, 'stock_quantity' => 2]);
+        $this->purchase($otherDonor, $reward);
+        $all = $this->report();
+        $filtered = $this->report(['year' => 2026, 'month' => 9, 'blood_type' => 'A', 'event_id' => (string) $event]);
+        $this->assertSame('Historical Drive', $filtered['filters']['event_title']);
+        $this->assertContains(['id' => (string) $event, 'title' => 'Historical Drive'], $filtered['events']);
+        $data = $filtered['data'];
+        $this->assertSame(24, $data['donation_summary']['completed']);
+        $this->assertCount(20, $data['completed_donations']);
+        $this->assertSame(24, array_sum(array_column($data['weekly_donations'], 'donations')));
+        $this->assertSame(24, $data['blood_types'][0]['value']);
+        $this->assertSame(['Historical Drive'], array_values(array_unique(array_column($data['completed_donations'], 'event'))));
+        $this->assertSame($all['data']['rewards_summary'], $data['rewards_summary']);
+        $this->assertSame($all['data']['reward_redemptions'], $data['reward_redemptions']);
+        $this->assertSame($all['data']['donor_summary'], $data['donor_summary']);
+        $this->assertSame(1, $this->report(['year' => 2026, 'month' => 9, 'event_id' => 'red-cross-dagupan'])['data']['donation_summary']['completed']);
+        $this->assertSame(1, $this->report(['year' => 2026, 'month' => 9, 'event_id' => (string) $otherEvent])['data']['donation_summary']['completed']);
+        $empty = $this->report(['year' => 2026, 'month' => 9, 'event_id' => (string) $event, 'blood_type' => 'B']);
+        $this->assertSame(0, $empty['data']['donation_summary']['completed']);
+        $this->assertSame([], $empty['data']['completed_donations']);
+        $this->assertSame([0, 0, 0, 0, 0], array_column($empty['data']['weekly_donations'], 'donations'));
+        $this->assertSame($all['events'], $this->report(['year' => 2026, 'month' => 8])['events'], 'Event options are independent of period and event creation/date.');
+        $this->assertSame(0, $this->report(['year' => 2026, 'month' => 8, 'event_id' => (string) $event])['data']['donation_summary']['completed']);
+    }
+
+    public static function invalidDonationFilters(): array
+    {
+        return [['blood_type', 'C+'], ['blood_type', 'A%'], ['blood_type', ['A+']], ['blood_type', ''],
+            ['event_id', '999999'], ['event_id', '-1'], ['event_id', '1 OR 1=1'], ['event_id', ['1']], ['event_id', '']];
+    }
+
+    #[DataProvider('invalidDonationFilters')]
+    public function test_invalid_donation_filters_are_rejected(string $field, mixed $value): void
+    {
+        $this->signIn();
+        $this->getJson('/api/admin/system-reports?'.http_build_query([$field => $value]))->assertUnprocessable()->assertJsonValidationErrors($field);
+    }
 }
